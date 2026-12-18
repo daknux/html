@@ -166,6 +166,14 @@ function installQuestWebXR(game) {
       const texture=new T.Texture();texture.generateMipmaps=false;
       texture.minFilter=T.LinearFilter;texture.magFilter=T.LinearFilter;
       texture.wrapS=texture.wrapT=T.ClampToEdgeWrapping;texture.flipY=false;
+      // Pixi render targets use a top-left image origin. This texture is shared
+      // directly on the GPU, so flipY upload flags cannot correct its orientation.
+      // Flip only HUD sampling; leave the world and background layers unchanged.
+      if(name==='hud'){
+        texture.repeat.set(1,-1);
+        texture.offset.set(0,1);
+        texture.updateMatrix();
+      }
       p=panels[name]={rt,texture,w:pw,h:ph};
     }
     if(p.w!==pw||p.h!==ph){p.rt.resize(pw,ph);p.w=pw;p.h=ph;}
@@ -192,6 +200,8 @@ function installQuestWebXR(game) {
     const hits=ray.intersectObject(hud,false);
     if(!hits.length||!hits[0].uv){pointer.visible=false;return false;}
     const hit=hits[0];
+    // Ray intersections return untransformed plane UVs: the physical top
+    // of the corrected HUD (v=1) maps to Pixi's top row (y=0).
     input.onMouseMove(hit.uv.x*game.getGameResolutionWidth(),(1-hit.uv.y)*game.getGameResolutionHeight());
     pointer.position.copy(hit.point).addScaledVector(d,-.003*worldScale);
     pointer.quaternion.copy(hud.quaternion);pointer.scale.setScalar(worldScale);pointer.visible=true;
