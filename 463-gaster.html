@@ -895,7 +895,7 @@ html, body {
       </div>
     </div>
 
-    <div id="yt" style="width:1px;height:1px;opacity:0.01;position:fixed;pointer-events:none;"></div>
+    <iframe id="yt" credentialless allow="autoplay; encrypted-media; fullscreen" referrerpolicy="strict-origin-when-cross-origin" title="YouTube soundtrack player" style="width:1px;height:1px;opacity:0.01;position:fixed;pointer-events:none;"></iframe>
   </div>
 
   <script src="https://www.youtube.com/iframe_api"></script>
@@ -1413,21 +1413,17 @@ html, body {
       });
 
       window.onYouTubeIframeAPIReady = function() {
-        player = new YT.Player('yt', {
-          videoId: '',
-          playerVars: {
-            playsinline: 1,
-            rel: 0,
-            origin: window.location.origin,
-            enablejsapi: 1
-          },
-          events: {
-            onReady: onPlayerReady,
-            onStateChange: onPlayerStateChange,
-            onError: onPlayerError
-          }
+        if (player) return;
+        const iframe = $('yt');
+        iframe.setAttribute('credentialless', '');
+        const params = new URLSearchParams({ enablejsapi: '1', playsinline: '1', rel: '0' });
+        if (location.origin !== 'null') params.set('origin', location.origin);
+        iframe.src = 'https://www.youtube.com/embed/videoseries?' + params;
+        player = new YT.Player(iframe, {
+          events: { onReady: onPlayerReady, onStateChange: onPlayerStateChange, onError: onPlayerError }
         });
       };
+
 
       function onPlayerReady(event) {
         playerReady = true;
