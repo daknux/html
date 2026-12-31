@@ -454,28 +454,68 @@ async function injectBlobScript(text, overrideSrc) {
         var readyFired = false;
 
         var unityConfigUrl = ios ? 'data:application/json;base64,' + btoa(unescape(encodeURIComponent(JSON.stringify(unityConfig)))) : URL.createObjectURL(new Blob([JSON.stringify(unityConfig)], { type: 'application/json' }));
-        var watchdog = setTimeout(function () { if (!readyFired) { setStatus('Unity is still initializing…'); console.warn('[unity] Startup has not completed after 60 seconds'); } }, 60000);
-        console.log('[unity] manifest URL:', unityConfigUrl);
-        var gameInstance = UnityLoader.instantiate('unity-canvas', unityConfigUrl, {
-            onProgress: function (instance, progress) {
-                setProgress(0.6 + progress * 0.38);
-                document.getElementById('loaderMB').textContent = fmtMB(progress * totalBuildBytes) + ' / ' + fmtMB(totalBuildBytes);
-                if (progress >= 1 && !readyFired) {
-                    readyFired = true;
-                    clearTimeout(watchdog);
-                    myGameInstance = instance || gameInstance;
-                    window.myGameInstance = myGameInstance;
-                    setProgress(1);
-                    setStatus('Ready');
-                    setTimeout(hideLoader, 100);
-                }
-            },
-            onError: function (instance, error) {
-                clearTimeout(watchdog);
-                console.error('[unity] error:', error);
-                setStatus('Error: ' + (error && error.message ? error.message : String(error)));
+        if (ios && !UnityLoader.SystemInfo.hasWebGL) {
+            throw new Error('WebGL is unavailable in this browser.');
+        }
+
+        var failed = false;
+        var watchdog = setTimeout(function () {
+            if (!readyFired && !failed) {
+                var status = document.getElementById('loaderStatus');
+                if (status) status.textContent += ' (still waiting)';
+                console.warn('[unity] Startup has not completed after 60 seconds');
             }
-        });
+        }, 60000);
+
+        function handleUnityError(error) {
+            if (readyFired || failed) return;
+            failed = true;
+            clearTimeout(watchdog);
+            console.error('[unity] error:', error);
+            setStatus('Error: ' + (error && error.message ? error.message : String(error)));
+            var detail = document.getElementById('loaderMB');
+            if (detail) detail.textContent = '';
+        }
+
+        function checkUnityCompatibility(instance, proceed, fail) {
+            if (!ios) return UnityLoader.compatibilityCheck(instance, proceed, fail);
+            if (!UnityLoader.SystemInfo.hasWebGL) return fail();
+            console.log('[unity] iOS compatibility warning acknowledged; continuing.');
+            setStatus('Reading game configuration…');
+            proceed();
+        }
+
+        console.log('[unity] manifest URL:', unityConfigUrl);
+        var gameInstance;
+        try {
+            gameInstance = UnityLoader.instantiate('unity-canvas', unityConfigUrl, {
+                compatibilityCheck: checkUnityCompatibility,
+                onProgress: function (instance, progress) {
+                    if (failed || readyFired) return;
+                    setProgress(0.6 + progress * 0.38);
+                    var detail = document.getElementById('loaderMB');
+                    if (detail) detail.textContent = fmtMB(progress * totalBuildBytes) + ' / ' + fmtMB(totalBuildBytes);
+                    if (progress < 0.9) {
+                        setStatus(progress === 0 ? 'Initializing Unity…' : 'Loading Unity…');
+                    } else if (progress < 1) {
+                        setStatus('Starting game…');
+                    }
+                    if (progress >= 1) {
+                        readyFired = true;
+                        clearTimeout(watchdog);
+                        myGameInstance = instance || gameInstance;
+                        window.myGameInstance = myGameInstance;
+                        setProgress(1);
+                        setStatus('Ready');
+                        setTimeout(hideLoader, 100);
+                    }
+                },
+                onerror: handleUnityError
+            });
+        } catch (error) {
+            handleUnityError(error);
+            return;
+        }
 
         myGameInstance = gameInstance;
         window.myGameInstance = gameInstance;
