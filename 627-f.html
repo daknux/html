@@ -64,6 +64,10 @@
 
 var canvas = document.getElementById('unity-canvas');
 var myGameInstance = null;
+var ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+if (ios) {
+    try { Object.defineProperty(window, 'devicePixelRatio', { configurable: true, get: function () { return 1; } }); } catch (e) {}
+}
 
 function hideLoader() {
     var el = document.getElementById('loader');
@@ -226,6 +230,7 @@ async function injectBlobScript(text, overrideSrc) {
         setStatus('Extracting…');
         var zip = await JSZip.loadAsync(buf.buffer);
         var names = Object.keys(zip.files);
+        buf = null; resp = null; reader = null; r = null;
 
         var prefix = '';
         var probe = names.find(function (n) { return /(^|\/)UnityLoader\.js$/i.test(n); });
@@ -266,6 +271,7 @@ async function injectBlobScript(text, overrideSrc) {
             document.getElementById('loaderMB').textContent = done + ' / ' + entries.length + ' files';
         }
 
+        zip = null; entries.length = 0; names.length = 0; ent = null; it = null; dec = null; b = null; typed = null;
         var loaderEntry = findBuildFile(/unityloader\.js$/i);
         var dataEntry = findBuildFile(/(^|\/)data\.data(\.unityweb)?$/i);
         var codeEntry = findBuildFile(/data\.wasm\.code(\.unityweb)?$/i);
@@ -296,7 +302,7 @@ async function injectBlobScript(text, overrideSrc) {
 
         var nativeFetch = window.fetch;
         window.fetch = async function (input, init) {
-            var urlStr = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+            var urlStr = typeof input === 'string' ? input : (input && (input.url || input.href) || '');
             if (urlStr && !urlStr.startsWith('blob:') && !urlStr.startsWith('data:')) {
                 var blob = findFileBlob(urlStr);
                 if (blob) {
@@ -365,7 +371,7 @@ async function injectBlobScript(text, overrideSrc) {
         var _plPending = false;
         var _plPendingTimer = null;
         var _oRequestPointerLock = Element.prototype.requestPointerLock;
-        if (_oRequestPointerLock) {
+        if (_oRequestPointerLock && !ios) {
             Element.prototype.requestPointerLock = function () {
                 if (document.pointerLockElement === this) return Promise.resolve();
                 if (_plPending) return Promise.resolve();
@@ -418,6 +424,8 @@ async function injectBlobScript(text, overrideSrc) {
         }
 
         setStatus('Starting game…');
+        document.getElementById('loaderMB').textContent = '';
+        await new Promise(function(resolve) { setTimeout(resolve, ios ? 300 : 0); });
         var dataUrl = URL.createObjectURL(dataEntry.blob);
         var codeUrl = URL.createObjectURL(codeEntry.blob);
         var frameworkUrl = URL.createObjectURL(frameworkEntry.blob);
@@ -445,7 +453,8 @@ async function injectBlobScript(text, overrideSrc) {
         var totalBuildBytes = dataEntry.blob.size + codeEntry.blob.size + frameworkEntry.blob.size;
         var readyFired = false;
 
-        var unityConfigUrl = URL.createObjectURL(new Blob([JSON.stringify(unityConfig)], { type: 'application/json' }));
+        var unityConfigUrl = ios ? 'data:application/json;base64,' + btoa(unescape(encodeURIComponent(JSON.stringify(unityConfig)))) : URL.createObjectURL(new Blob([JSON.stringify(unityConfig)], { type: 'application/json' }));
+        var watchdog = setTimeout(function () { if (!readyFired) { setStatus('Unity is still initializing…'); console.warn('[unity] Startup has not completed after 60 seconds'); } }, 60000);
         console.log('[unity] manifest URL:', unityConfigUrl);
         var gameInstance = UnityLoader.instantiate('unity-canvas', unityConfigUrl, {
             onProgress: function (instance, progress) {
@@ -453,6 +462,7 @@ async function injectBlobScript(text, overrideSrc) {
                 document.getElementById('loaderMB').textContent = fmtMB(progress * totalBuildBytes) + ' / ' + fmtMB(totalBuildBytes);
                 if (progress >= 1 && !readyFired) {
                     readyFired = true;
+                    clearTimeout(watchdog);
                     myGameInstance = instance || gameInstance;
                     window.myGameInstance = myGameInstance;
                     setProgress(1);
@@ -461,6 +471,7 @@ async function injectBlobScript(text, overrideSrc) {
                 }
             },
             onError: function (instance, error) {
+                clearTimeout(watchdog);
                 console.error('[unity] error:', error);
                 setStatus('Error: ' + (error && error.message ? error.message : String(error)));
             }
