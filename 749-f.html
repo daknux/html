@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Baldi's Basics Plus</title>
+    <link rel="icon" href="data:,">
+    <style>
+  html, body {
+    margin:0; padding:0; width:100vw; height:100vh;
+    overflow:hidden; background:#000; color:#fff;
+    font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    -webkit-user-select:none; user-select:none;
+    -webkit-tap-highlight-color:rgba(0,0,0,0);
+  }
+  canvas:focus { outline:none; }
+  #unity-canvas {
+    width:100vw; height:100vh; display:block;
+    position:absolute; left:0; top:0; background:#000; outline:none;
+  }
+  #loader {
+    position:fixed; inset:0; z-index:9999;
+    display:flex; flex-direction:column; align-items:center; justify-content:center;
+    background:#000; color:#fff;
+    transition:opacity .4s ease;
+  }
+  #loader .spinner {
+    width:50px; height:50px; border-radius:50%;
+    border:4px solid rgba(255,255,255,0.1);
+    border-left-color:#09f;
+    animation:spin 1s linear infinite;
+  }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  #loader .status {
+    margin-top:16px; font-size:14px; opacity:0.85;
+    min-height:18px; text-align:center; padding:0 20px;
+  }
+  #loader .bar-wrap {
+    margin-top:20px;
+    width:260px; height:8px;
+    background:rgba(255,255,255,0.1);
+    border-radius:4px; overflow:hidden;
+  }
+  #loader .bar {
+    height:100%; width:0%; background:#09f;
+    transition:width .15s linear;
+  }
+  #loader .mb {
+    margin-top:6px; font-size:12px; opacity:0.5;
+    font-variant-numeric:tabular-nums;
+  }
+</style>
+</head>
+<body>
+    <div id="unity-fullscreen-container">
+    <canvas id="unity-canvas" width="960" height="600" oncontextmenu="return false" tabindex="-1"></canvas>
+    </div>
+    <div id="loader">
+      <div class="spinner"></div>
+      <div class="status" id="loaderStatus">Preparing…</div>
+      <div class="bar-wrap"><div class="bar" id="loaderBar"></div></div>
+      <div class="mb" id="loaderMB"></div>
+    </div>
+<script>
+// Localization text and audio fix by RalseiRals
+(async () => {
+    function installAudioFix() {
+        const tag = '[AudioFix]';
+        const nativeInstantiate = WebAssembly.instantiate;
+        const nativeInstantiateStreaming = WebAssembly.instantiateStreaming;
+        const nativeError = console.error;
+        const nativeWarn = console.warn;
+        const clipRecords = new Map();
+        const instrumented = new WeakMap();
+        const recent = [];
+        const stats = {
+            hooked: false,
+            loads: 0,
+            originallyCompressed: 0,
+            decoded: 0,
+            decodeFailures: 0,
+            getDataCalls: 0,
+            successfulReads: 0,
+            pcmFallbacks: 0,
+            emptyReads: 0,
+            metadataFallbacks: 0,
+            nativeWarnings: 0,
+            nativeGuardPatch: 'not attempted',
+            nativeGuardOffset: '0x2e90876'
+        };
+        let activeLoad = null;
+        let memory = null;
+        function event(type, details) {
+            recent.push({type, time: Math.round(performance.now()), ...details});
+            if (recent.length > 35) recent.shift();
+        }
+        function pcm(record) {
+            return record?.bufferRef?.deref?.() || record?.buffer || null;
+        }
+        function heapBuffer() {
+            return memory?.buffer || window.unityModule?.HEAPU32?.buffer || null;
+        }
+        function registerBuffer(record, buffer) {
+            if (!record || !buffer || record.decoded) return;
+            record.decoded = true;
+            if (typeof WeakRef === 'function') record.bufferRef = new WeakRef(buffer);
+            else record.buffer = buffer;
+            stats.decoded++;
+            if (stats.decoded <= 5 || stats.decoded % 100 === 0) {
+                console.log(tag, 'Decoded PCM', {id: record.id, samples: buffer.length, channels: buffer.numberOfChannels, rate: buffer.sampleRate, decoded: stats.decoded});
+            }
+        }
+        function decodeFailed(record, error) {
+            if (record.failed || record.decoded) return;
+            record.failed = true;
+            stats.decodeFailures++;
+            console.warn(tag, 'Audio decode failed', record.id, String(error));
+        }
+        const prototypes = [];
+        for (const ctor of [window.AudioContext, window.webkitAudioContext, window.OfflineAudioContext, window.webkitOfflineAudioContext, window.BaseAudioContext]) {
+            if (!ctor?.prototype) continue;
+            let proto = ctor.prototype;
+            while (proto && !Object.prototype.hasOwnProperty.call(proto, 'decodeAudioData')) proto = Object.getPrototypeOf(proto);
+            if (proto && !prototypes.includes(proto)) prototypes.push(proto);
+        }
+        for (const proto of prototypes) {
+            const original = proto.decodeAudioData;
+            if (typeof original !== 'function') continue;
+            try {
+                proto.decodeAudioData = function(data, success, failure) {
+                    const record = activeLoad;
+                    if (!record) return original.apply(this, arguments);
+                    const onSuccess = typeof success === 'function' ? function(buffer) {
+                        registerBuffer(record, buffer);
+                        return success.apply(this, arguments);
+                    } : success;
+                    const onFailure = typeof failure === 'function' ? function(error) {
+                        decodeFailed(record, error);
+                        return failure.apply(this, arguments);
+                    } : failure;
+                    try {
+                        const result = original.call(this, data, onSuccess, onFailure);
+                        if (result && typeof result.then === 'function') result.then(buffer => registerBuffer(record, buffer), error => decodeFailed(record, error));
+                        return result;
+                    } catch (error) {
+                        decodeFailed(record, error);
+                        throw error;
+                    }
+                };
+            } catch (error) {
+                console.warn(tag, 'Decoder hook unavailable', String(error));
+            }
+        }
+        function hookImports(imports) {
+            if (!imports || typeof imports !== 'object') return imports;
+            const env = imports.env;
+            if (!env || typeof env.JS_Sound_Load !== 'function') return imports;
+            if (instrumented.has(imports)) return instrumented.get(imports);
+            const patched = Object.assign({}, env);
+            patched.JS_Sound_Load = function(ptr, length, decompress, fmodSoundType) {
+                const record = {id: null, length, requestedDecompress: decompress, type: fmodSoundType};
+                const previous = activeLoad;
+                activeLoad = record;
+                let id;
+                try {
+                    id = env.JS_Sound_Load.call(this, ptr, length, 1, fmodSoundType);
+                } finally {
+                    activeLoad = previous;
+                }
+                record.id = id;
+                if (id) clipRecords.set(id, record);
+                stats.loads++;
+                if (!decompress) stats.originallyCompressed++;
+                if (stats.loads <= 5 || stats.loads % 100 === 0) {
+                    console.log(tag, 'Forced DecompressOnLoad at JS bridge', {id, bytes: length, requested: decompress, loads: stats.loads, originallyCompressed: stats.originallyCompressed});
+                }
+                return id;
+            };
+            if (typeof env.JS_Sound_GetData === 'function') {
+                patched.JS_Sound_GetData = function(id, ptr, length) {
+                    stats.getDataCalls++;
+                    const result = env.JS_Sound_GetData.apply(this, arguments);
+                    if (result > 0) {
+                        stats.successfulReads++;
+                        event('GetData', {id, bytes: result});
+                        if (stats.successfulReads <= 8) console.log(tag, 'PCM read OK', id, result, 'bytes');
+                        return result;
+                    }
+                    const buffer = pcm(clipRecords.get(id));
+                    const raw = heapBuffer();
+                    if (buffer && raw && ptr >= 0 && length > 0 && ptr % 4 === 0 && ptr + length <= raw.byteLength) {
+                        const output = new Float32Array(raw, ptr, Math.floor(length / 4));
+                        const samples = Math.min(buffer.length, Math.floor(output.length / buffer.numberOfChannels));
+                        if (samples > 0) {
+                            for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+                                output.set(buffer.getChannelData(channel).subarray(0, samples), channel * samples);
+                            }
+                            const bytes = samples * buffer.numberOfChannels * 4;
+                            stats.pcmFallbacks++;
+                            event('PCM fallback', {id, bytes});
+                            console.log(tag, 'Recovered PCM', id, bytes, 'bytes');
+                            return bytes;
+                        }
+                    }
+                    stats.emptyReads++;
+                    event('Empty GetData', {id, bytes: length, decoded: !!buffer});
+                    if (stats.emptyReads <= 10) console.warn(tag, 'PCM unavailable', {id, length, decoded: !!buffer});
+                    return result;
+                };
+            }
+            if (typeof env.JS_Sound_GetLength === 'function') {
+                patched.JS_Sound_GetLength = function(id) {
+                    const result = env.JS_Sound_GetLength.apply(this, arguments);
+                    return result || pcm(clipRecords.get(id))?.length || result;
+                };
+            }
+            if (typeof env.JS_Sound_GetMetaData === 'function') {
+                patched.JS_Sound_GetMetaData = function(id, ptr) {
+                    const result = env.JS_Sound_GetMetaData.apply(this, arguments);
+                    const buffer = pcm(clipRecords.get(id));
+                    const raw = heapBuffer();
+                    if (buffer && raw && ptr >= 0 && ptr % 4 === 0 && ptr + 8 <= raw.byteLength) {
+                        const output = new Uint32Array(raw, ptr, 2);
+                        if (!result || output[0] === 0 || output[1] === 0) {
+                            output[0] = buffer.numberOfChannels;
+                            output[1] = buffer.sampleRate;
+                            stats.metadataFallbacks++;
+                            return 1;
+                        }
+                    }
+                    return result;
+                };
+            }
+            if (typeof env.JS_Sound_GetLoadState === 'function') {
+                patched.JS_Sound_GetLoadState = function(id) {
+                    const result = env.JS_Sound_GetLoadState.apply(this, arguments);
+                    return pcm(clipRecords.get(id)) ? 0 : result;
+                };
+            }
+            if (typeof env.JS_Sound_ReleaseInstance === 'function') {
+                patched.JS_Sound_ReleaseInstance = function(id) {
+                    const result = env.JS_Sound_ReleaseInstance.apply(this, arguments);
+                    clipRecords.delete(id);
+                    return result;
+                };
+            }
+            if (typeof env.JS_Sound_Play === 'function') {
+                patched.JS_Sound_Play = function(id, channel, offset, delay) {
+                    event('Play', {id, channel, decoded: !!pcm(clipRecords.get(id))});
+                    return env.JS_Sound_Play.apply(this, arguments);
+                };
+            }
+            const replacement = Object.assign({}, imports, {env: patched});
+            if (imports.wasi_snapshot_preview1 === env) replacement.wasi_snapshot_preview1 = patched;
+            instrumented.set(imports, replacement);
+            stats.hooked = true;
+            console.log(tag, 'Unity audio WASM imports hooked');
+            return replacement;
+        }
+        function rememberInstance(result) {
+            const instance = result?.instance || result;
+            if (instance?.exports?.memory instanceof WebAssembly.Memory) memory = instance.exports.memory;
+            return result;
+        }
+        const guardPatch = {
+            functionId: 142598,
+            bodyStart: 48824806,
+            bodySize: 3272,
+            guardOffset: 48826480,
+            offset: 48826486,
+            warningOffset: 48826753,
+            original: '410547',
+            replacement: '1a4100',
+            checks: [
+                [0, '0061736d01000000'],
+                [48824804, 'c81902067f017e200128020021072001280204200010d8c2076e2105410021012300'],
+                [48826466, '01ec0141c38e3a41c40410ca0c0b20002802d40141054704404192880e2103024020012802482201450d00'],
+                [48826736, 'eb0141c000491b3602f401200041f0016a10b40a20002d00eb0141c0017141c00047']
+            ]
+        };
+        function hexBytes(hex) {
+            return Uint8Array.from(hex.match(/../g), value => parseInt(value, 16));
+        }
+        function matchBytes(bytes, offset, expected) {
+            if (offset < 0 || offset + expected.length > bytes.length) return false;
+            return expected.every((byte, index) => bytes[offset + index] === byte);
+        }
+        function patchNativeGuard(source) {
+            if (new URLSearchParams(location.search).get('audioGuard') === 'off') {
+                stats.nativeGuardPatch = 'disabled by URL';
+                console.log(tag, 'Native guard patch disabled');
+                return source;
+            }
+            let bytes;
+            if (source instanceof ArrayBuffer) bytes = new Uint8Array(source);
+            else if (ArrayBuffer.isView(source)) bytes = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+            else {
+                stats.nativeGuardPatch = 'raw WASM unavailable';
+                console.warn(tag, 'Cannot patch a precompiled WASM module');
+                return source;
+            }
+            if (!guardPatch.checks.every(([offset, hex]) => matchBytes(bytes, offset, hexBytes(hex)))) {
+                stats.nativeGuardPatch = 'signature mismatch; unchanged';
+                console.warn(tag, 'Native guard signature mismatch. Original WASM will be used.');
+                return source;
+            }
+            const original = hexBytes(guardPatch.original);
+            if (!matchBytes(bytes, guardPatch.offset, original)) {
+                stats.nativeGuardPatch = 'guard bytes mismatch; unchanged';
+                console.warn(tag, 'Guard bytes differ. Original WASM will be used.');
+                return source;
+            }
+            const patched = bytes.slice();
+            patched.set(hexBytes(guardPatch.replacement), guardPatch.offset);
+            stats.nativeGuardPatch = 'verified and applied';
+            console.log(tag, 'Native PCM-format guard patched', {
+                functionId: guardPatch.functionId,
+                offset: '0x' + guardPatch.offset.toString(16),
+                from: guardPatch.original,
+                to: guardPatch.replacement,
+                sameSize: patched.byteLength === bytes.byteLength
+            });
+            return patched;
+        }
+        async function instantiatePatched(source, imports) {
+            const patched = patchNativeGuard(source);
+            const hooked = hookImports(imports);
+            try {
+                return rememberInstance(await nativeInstantiate.call(WebAssembly, patched, hooked));
+            } catch (error) {
+                if (patched === source || !(error instanceof WebAssembly.CompileError)) throw error;
+                stats.nativeGuardPatch = 'compile failed; reverted';
+                console.warn(tag, 'Patched WASM did not compile. Retrying original bytes.', error);
+                return rememberInstance(await nativeInstantiate.call(WebAssembly, source, hooked));
+            }
+        }
+        function isUnityAudioModule(imports) {
+            return typeof imports?.env?.JS_Sound_Load === 'function' &&
+                typeof imports?.env?.JS_Sound_GetData === 'function';
+        }
+        WebAssembly.instantiate = function(source, imports) {
+            if (isUnityAudioModule(imports)) return instantiatePatched(source, imports);
+            return nativeInstantiate.call(WebAssembly, source, imports);
+        };
+        if (typeof nativeInstantiateStreaming === 'function') {
+            WebAssembly.instantiateStreaming = async function(source, imports) {
+                if (!isUnityAudioModule(imports)) return nativeInstantiateStreaming.call(WebAssembly, source, imports);
+                const response = await source;
+                if (!response.ok) throw new Error('WASM HTTP ' + response.status);
+                return instantiatePatched(await response.arrayBuffer(), imports);
+            };
+        }
+        function diagnosticWarning(args) {
+            const message = args.filter(value => typeof value === 'string').join(' ');
+            if (/Cannot get data on compressed samples|DecompressOnLoad|getData\(\) is not supported for compressed sound/i.test(message)) {
+                stats.nativeWarnings++;
+                console.log(tag, 'Compressed-sample warning detected', message);
+                console.log(tag, 'Audio bridge snapshot', {...stats}, recent.slice(-15));
+                console.log(tag, 'Warning stack', new Error().stack);
+            }
+        }
+        console.error = function(...args) {
+            const result = nativeError.apply(this, args);
+            diagnosticWarning(args);
+            return result;
+        };
+        console.warn = function(...args) {
+            const result = nativeWarn.apply(this, args);
+            diagnosticWarning(args);
+            return result;
+        };
+        window.audioFixStatus = function() {
+            const report = {...stats, activeClips: clipRecords.size, recent: recent.slice()};
+            console.log(tag, 'Status', report);
+            return report;
+        };
+        console.log(tag, 'Experimental PCM compatibility patch armed');
+    }
+
+    const ZIP_URL = 'https://quizizz.com/_media/uploadedFiles/b786cc53-c535-4bdc-b11d-06fc0f305a12-v2';
+    const stem = 'BaldisBasics-WebPort4plsworkpleasefullbuildbro';
+    const canvas = document.getElementById('unity-canvas');
+    const loader = document.getElementById('loader');
+    const nativeFetch = window.fetch.bind(window);
+    const assets = new Map(), urls = new Map(), installed = new WeakSet();
+    const base = new URL('StreamingAssets/', document.baseURI).href.replace(/\/$/, '');
+    const mb = n => (n / 1048576).toFixed(1) + ' MB';
+    function progress(text, p, detail = '') {
+        document.getElementById('loaderStatus').textContent = text;
+        document.getElementById('loaderBar').style.width = Math.min(100, Math.max(0,p)) + '%';
+        document.getElementById('loaderMB').textContent = detail;
+    }
+    function script(url) {
+        return new Promise((resolve,reject) => {
+            const s = document.createElement('script');
+            s.src = url; s.onload = resolve; s.onerror = () => reject(new Error('Script failed: ' + url));
+            document.head.appendChild(s);
+        });
+    }
+    function key(input) {
+        let path = String(input?.url || input?.href || input).replace(/\\/g,'/').split(/[?#]/)[0];
+        try { path = decodeURIComponent(path); } catch (_) {}
+        const match = path.match(/(?:^|\/)StreamingAssets(?:\/|$)(.*)/i);
+        return match ? match[1] : null;
+    }
+    function mime(name) {
+        return ({json:'application/json',txt:'text/plain',lua:'text/plain',obj:'text/plain',mtl:'text/plain',png:'image/png',wav:'audio/wav',mid:'audio/midi',js:'application/javascript',wasm:'application/wasm'})[name.split('.').pop().toLowerCase()] || 'application/octet-stream';
+    }
+    function install(M) {
+        if (!M || installed.has(M)) return;
+        const FS = M.FS;
+        const mkdir = M.FS_createPath ? M.FS_createPath.bind(M) : FS?.createPath?.bind(FS);
+        const create = M.FS_createDataFile ? M.FS_createDataFile.bind(M) : FS?.createDataFile?.bind(FS);
+        if (!mkdir || !create) { console.warn('[Baldi] Filesystem helpers unavailable'); return; }
+        let count = 0;
+        const failures = [];
+        const roots = new Set(['/StreamingAssets','/Data/StreamingAssets','/Baldi_Data/StreamingAssets','/BaldisBasics_Data/StreamingAssets','/'+base,'/'+base.replace(/:\/\//,':/'),'/https:/www.w3schools.com/html/StreamingAssets']);
+        const dirs = new Set();
+        for (const root of roots) {
+            for (const [name, bytes] of assets) {
+                const parts = (root+'/'+name).split('/').filter(Boolean);
+                const file = parts.pop();
+                let parent = '/';
+                for (const part of parts) {
+                    const next = parent === '/' ? '/'+part : parent+'/'+part;
+                    if (!dirs.has(next)) { try { mkdir(parent,part,true,true); } catch (_) {} dirs.add(next); }
+                    parent = next;
+                }
+                try { create(parent,file,bytes,true,false,true); if (root === '/StreamingAssets') count++; }
+                catch (e) { if (root === '/StreamingAssets') failures.push(name+': '+e); }
+            }
+        }
+        if (FS) {
+            for (const method of ['lookupPath','open','stat','lstat','readFile','analyzePath','readdir']) {
+                const original = FS[method];
+                if (typeof original !== 'function') continue;
+                FS[method] = function(path,...args) {
+                    if (typeof path === 'string') {
+                        const name = key(path);
+                        if (name !== null) path = '/StreamingAssets'+(name ? '/'+name : '');
+                    }
+                    return original.call(this,path,...args);
+                };
+            }
+        }
+        installed.add(M);
+        if (failures.length) console.warn('[Baldi] Mount failures:',failures);
+        console.info('[Baldi] Mounted '+count+' / '+assets.size+' StreamingAssets files');
+    }
+    try {
+        await script('https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js');
+        progress('Downloading game…',0);
+        const response = await nativeFetch(ZIP_URL);
+        if (!response.ok) throw new Error('ZIP download HTTP '+response.status);
+        const total = Number(response.headers.get('content-length')) || 0;
+        const chunks = [];
+        let received = 0;
+        if (response.body) {
+            const reader = response.body.getReader();
+            while (true) {
+                const {done,value} = await reader.read();
+                if (done) break;
+                chunks.push(value); received += value.byteLength;
+                progress('Downloading game…',total ? received/total*35 : 0,mb(received)+(total?' / '+mb(total):''));
+            }
+        } else chunks.push(await response.arrayBuffer());
+        let zip = await JSZip.loadAsync(await new Blob(chunks).arrayBuffer());
+        chunks.length = 0;
+        const probe = Object.keys(zip.files).find(n => n.endsWith('Build/'+stem+'.loader.js'));
+        if (!probe) throw new Error('Unity loader missing from ZIP');
+        const prefix = probe.slice(0,-('Build/'+stem+'.loader.js').length);
+        const entries = Object.values(zip.files).filter(e => !e.dir && e.name.startsWith(prefix+'StreamingAssets/'));
+        for (let i=0;i<entries.length;i++) {
+            const e = entries[i], name = e.name.slice((prefix+'StreamingAssets/').length);
+            const bytes = await e.async('uint8array');
+            assets.set(name,bytes);
+            urls.set(name,URL.createObjectURL(new Blob([bytes],{type:mime(name)})));
+            progress('Extracting StreamingAssets…',35+15*(i+1)/entries.length,(i+1)+' / '+entries.length);
+        }
+        for (const name of ['Subtitles_En.json','Subtitles_Fr.json','credits.txt','licenses.txt']) if (!assets.has(name)) throw new Error('Missing StreamingAssets/'+name);
+        const build = {};
+        const extensions = ['loader.js','data','framework.js','wasm'];
+        for (let i=0;i<extensions.length;i++) {
+            const ext = extensions[i], e = zip.file(prefix+'Build/'+stem+'.'+ext);
+            if (!e) throw new Error('Missing Unity '+ext);
+            const bytes = await e.async('uint8array');
+            if (!bytes.length) throw new Error('Empty Unity '+ext);
+            if (ext === 'wasm' && !(bytes[0]===0 && bytes[1]===97 && bytes[2]===115 && bytes[3]===109)) throw new Error('Invalid WebAssembly header');
+            build[ext] = URL.createObjectURL(new Blob([bytes],{type:mime('file.'+ext)}));
+            progress('Extracting Unity build…',50+10*(i+1)/extensions.length,mb(bytes.length));
+        }
+        zip = null;
+        window.fetch = function(input,init) {
+            const name = key(input);
+            if (assets.has(name)) {
+                const bytes = assets.get(name);
+                const method = String(init?.method || input?.method || 'GET').toUpperCase();
+                return Promise.resolve(new Response(method==='HEAD'?null:bytes,{headers:{'Content-Type':mime(name),'Content-Length':String(bytes.length)}}));
+            }
+            return nativeFetch(input,init);
+        };
+        const open = XMLHttpRequest.prototype.open;
+        XMLHttpRequest.prototype.open = function(method,url,...args) {
+            return open.call(this,method,urls.get(key(url)) || url,...args);
+        };
+        installAudioFix();
+        await script(build['loader.js']);
+        const config = {
+            arguments: [], dataUrl:build.data, frameworkUrl:build['framework.js'], codeUrl:build.wasm,
+            streamingAssetsUrl:base, fullscreenElementID:'unity-fullscreen-container',
+            companyName:'Basically Games', productName:"Baldi's Basics Plus", productVersion:'0.14.7',
+            showBanner:(msg,type)=>console[type==='error'?'error':'warn']('[Unity]',msg),
+            preRun:[function(M){install(M || this);}]
+        };
+        progress('Starting Unity…',60);
+        const instance = await createUnityInstance(canvas,config,p=>progress('Starting Unity…',60+38*p));
+        window.unityInstance = instance;
+        window.unityModule = instance.Module;
+        install(instance.Module);
+        progress('Ready',100);
+        loader.style.opacity = '0';
+        setTimeout(()=>loader.remove(),500);
+        canvas.focus();
+    } catch (e) {
+        console.error('[Baldi]',e);
+        progress('Unable to start game',0,String(e.message || e));
+        loader.querySelector('.spinner').style.animation = 'none';
+    }
+})();
+</script>
+</body>
+</html>
